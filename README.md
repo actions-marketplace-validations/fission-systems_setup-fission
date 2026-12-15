@@ -74,6 +74,17 @@ A longer walkthrough is on the blog: [Headless decompilation in a script or a CI
 
 Any other OS or architecture fails the step with a message, rather than installing something that cannot run.
 
+## Testing against each Fission release
+
+[`test.yml`](.github/workflows/test.yml) installs through this action on all
+five runners above. Fission's *Release downstream* workflow runs it for every
+published release: the new tag, and `latest` as well when the tag is the latest
+release (it must resolve to that tag). Each run checks the archive against both
+its `.sha256` file and the release's `SHA256SUMS`, and that `fission_cli
+--version` names the release's tag and commit. A push, pull request or the
+weekly schedule tests `latest` and `v0.8.0`. The action is released by hand,
+only when it needs a change.
+
 ## What it does not do
 
 It does not install Fission's optional FID signature packs. Run `fission-install-resources` from the same `bin` directory if a workflow needs them.
