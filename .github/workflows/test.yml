@@ -52,6 +52,18 @@ permissions:
   contents: read
 
 jobs:
+  # The shared release check (Fission's release-identity.yml): the tag
+  # (empty: the latest release), its commit from release.json (checked against
+  # the tag), and the latest release's tag, all resolved with this run's token.
+  release:
+    name: Release
+    # First-party: the check tracks Fission main.
+    uses: fission-systems/Fission/.github/workflows/release-identity.yml@ci/release-identity # zizmor: ignore[unpinned-uses]
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ inputs.sha }}
+      follow_latest: false
+
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -74,7 +86,7 @@ jobs:
 
   install:
     name: ${{ matrix.os }} / ${{ matrix.version }}
-    needs: plan
+    needs: [plan, release]
     strategy:
       fail-fast: false
       matrix:
@@ -97,18 +109,20 @@ jobs:
         env:
           WANT: ${{ matrix.version }}
           GOT: ${{ steps.fission.outputs.version }}
-          TAG: ${{ inputs.tag }}
-          SHA: ${{ inputs.sha }}
+          TAG: ${{ needs.release.outputs.tag }}
+          SHA: ${{ needs.release.outputs.sha }}
+          LATEST: ${{ needs.release.outputs.latest }}
         run: |
           set -euo pipefail
           out="$(fission_cli --version)"
           echo "$out"
           test -n "$GOT"
           if [ "$WANT" != latest ]; then test "$GOT" = "$WANT"; fi
-          # Dispatched for a release that is the latest: `latest` must be it.
-          if [ "$WANT" = latest ] && [ -n "$TAG" ]; then test "$GOT" = "$TAG"; fi
+          # `latest` must resolve to the latest release.
+          if [ "$WANT" = latest ]; then test "$GOT" = "$LATEST"; fi
           grep -F "(${GOT}," <<<"$out"
-          if [ -n "$SHA" ] && [ "$GOT" = "$TAG" ]; then grep -F "(${GOT}, commit ${SHA})" <<<"$out"; fi
+          # The checked release must report the commit its release.json names.
+          if [ "$GOT" = "$TAG" ]; then grep -F "(${GOT}, commit ${SHA})" <<<"$out"; fi
 
       - name: The archive matches the release's SHA256SUMS
         shell: bash
