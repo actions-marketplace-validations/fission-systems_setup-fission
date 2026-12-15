@@ -1,10 +1,50 @@
 name: test
 
+# Install through this action on every runner it supports and check what was
+# installed: the requested release (and `latest`), the archive's SHA-256
+# against both its .sha256 file (the action) and the release's SHA256SUMS
+# (here), and `fission_cli --version` naming the release.
+#
+# Fission's "Release downstream" workflow dispatches this for each published
+# release with `tag` and `sha`; then the matrix tests that tag, and `latest`
+# too when the tag is the latest release (expecting `latest` to resolve to
+# it), and the binary must report that tag and commit. A push, pull request
+# or the weekly schedule tests `latest` and a pinned older release.
+#
+# The action itself is released by hand, only when it needs a change.
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.tag != ''
+      && format('release {0}{1} [{2}]', inputs.tag, inputs.dry_run && ' (dry-run)' || '', inputs.request_id)
+      || github.event_name == 'pull_request' && github.event.pull_request.title
+      || format('test ({0})', github.event_name) }}
+
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Fission release tag to test (empty for latest and the pinned release)
+        type: string
+        default: ""
+      sha:
+        description: The commit the release's release.json names (checked against --version when set)
+        type: string
+        default: ""
+      dry_run:
+        description: No effect (this workflow only tests); recorded in the run name
+        type: boolean
+        default: false
+      request_id:
+        description: Set by Fission's Release downstream workflow to find this run
+        type: string
+        default: ""
+      latest:
+        description: The tag is the latest release, so `latest` must resolve to it
+        type: boolean
+        default: false
   schedule:
     - cron: "17 4 * * 1"
 
@@ -12,16 +52,40 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      versions: ${{ steps.v.outputs.versions }}
+    steps:
+      - id: v
+        env:
+          TAG: ${{ inputs.tag }}
+          LATEST: ${{ inputs.latest && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            echo 'versions=["latest","v0.8.0"]' >> "$GITHUB_OUTPUT"
+          elif [[ "$LATEST" == true ]]; then
+            jq -cn --arg t "$TAG" '[$t, "latest"]' | sed 's/^/versions=/' >> "$GITHUB_OUTPUT"
+          else
+            jq -cn --arg t "$TAG" '[$t]' | sed 's/^/versions=/' >> "$GITHUB_OUTPUT"
+          fi
+
   install:
     name: ${{ matrix.os }} / ${{ matrix.version }}
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
-        version: [latest, v0.8.0]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - id: fission
         uses: ./
@@ -33,11 +97,42 @@ jobs:
         env:
           WANT: ${{ matrix.version }}
           GOT: ${{ steps.fission.outputs.version }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
         run: |
-          fission_cli --version
+          set -euo pipefail
+          out="$(fission_cli --version)"
+          echo "$out"
           test -n "$GOT"
           if [ "$WANT" != latest ]; then test "$GOT" = "$WANT"; fi
-          fission_cli --version | grep -F "(${GOT},"
+          # Dispatched for a release that is the latest: `latest` must be it.
+          if [ "$WANT" = latest ] && [ -n "$TAG" ]; then test "$GOT" = "$TAG"; fi
+          grep -F "(${GOT}," <<<"$out"
+          if [ -n "$SHA" ] && [ "$GOT" = "$TAG" ]; then grep -F "(${GOT}, commit ${SHA})" <<<"$out"; fi
+
+      - name: The archive matches the release's SHA256SUMS
+        shell: bash
+        env:
+          GOT: ${{ steps.fission.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/setup-fission"
+          archive=""
+          for f in "$dir"/fission-*.tar.gz "$dir"/fission-*.zip; do
+            if [ -f "$f" ]; then archive="$(basename "$f")"; break; fi
+          done
+          test -n "$archive"
+          curl -fsSL --retry 3 -o "${dir}/SHA256SUMS" \
+            "https://github.com/fission-systems/Fission/releases/download/${GOT}/SHA256SUMS"
+          want="$(awk -v a="$archive" '$2 == a || $2 == "*"a {print $1}' "${dir}/SHA256SUMS")"
+          if command -v sha256sum >/dev/null 2>&1; then
+            got="$(sha256sum < "${dir}/${archive}" | awk '{print $1}')"
+          else
+            got="$(shasum -a 256 < "${dir}/${archive}" | awk '{print $1}')"
+          fi
+          echo "${archive}: SHA256SUMS ${want}, download ${got}"
+          test -n "$want"
+          test "$want" = "$got"
 
       - name: Analyse a binary through the JSON contract
         shell: bash
@@ -57,11 +152,15 @@ jobs:
   bad-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - id: fission
         uses: ./
         continue-on-error: true
         with:
           version: "not-a-tag"
       - name: an invalid version fails the step
-        run: test "${{ steps.fission.outcome }}" = failure
+        env:
+          OUTCOME: ${{ steps.fission.outcome }}
+        run: test "$OUTCOME" = failure
